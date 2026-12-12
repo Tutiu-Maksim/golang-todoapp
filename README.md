@@ -4,12 +4,18 @@
 
 ## Архитектура
 
-- `cmd/todoapp` — точка входа. Собирает конфигурацию, пул подключений PostgreSQL, сервисы и HTTP-сервер.
+- `cmd/todoapp` — точка входа. Собирает конфигурацию, клиенты PostgreSQL и Redis, сервисы и HTTP-сервер.
 - `internal/features/{users,tasks,statistics}` — модули API. Слой `transport/http` принимает запросы и формирует ответы, `service` выполняет операции приложения, `repository/postgres` работает с базой.
-- `internal/core` — модели и валидация, обработка HTTP-ошибок, логирование, конфигурация и адаптер pgx.
+- `internal/core` — модели и валидация, обработка HTTP-ошибок, логирование, конфигурация, адаптер pgx и кеш Redis.
 - `public/index.html` — веб-интерфейс, который отдаёт модуль `internal/features/web`. Описание API находится в `docs`, миграции PostgreSQL — в `migrations`.
 
 Пользователь является автором задачи. PostgreSQL хранит ссылку на автора и не позволяет удалить пользователя с существующими задачами. У пользователей и задач есть поле `version`. При обновлении оно увеличивается и защищает от одновременной перезаписи.
+
+## Кеш Redis
+
+GET-запросы к пользователям, задачам и статистике сначала проверяют Redis. При промахе приложение читает PostgreSQL и сохраняет успешный результат на время, заданное в `REDIS_CACHE_TTL` в `.env`. Значение по умолчанию — `5m`. При недоступности Redis GET-запросы обслуживает PostgreSQL.
+
+Создание, изменение и удаление пользователя сбрасывают кеш пользователей. Такие же операции с задачами сбрасывают кеш задач и статистики. Redis хранит кеш в памяти, поэтому его содержимое сбрасывается при перезапуске контейнера.
 
 ## Запуск в Docker
 
@@ -21,7 +27,7 @@ make todoapp-deploy
 make ps
 ```
 
-Compose дождётся готовности PostgreSQL, применит миграции и запустит приложение. По умолчанию доступны [интерфейс](http://localhost:5050/), [Swagger UI](http://localhost:5050/swagger/index.html) и API по адресу `http://localhost:5050/api/v1`.
+Compose дождётся готовности PostgreSQL, применит миграции и запустит Redis и приложение. По умолчанию доступны [интерфейс](http://localhost:5050/), [Swagger UI](http://localhost:5050/swagger/index.html) и API по адресу `http://localhost:5050/api/v1`.
 
 `HTTP_PORT` задаёт внешний порт контейнера, `HTTP_ADDR` — адрес сервера при запуске через Go. `POSTGRES_USER`, `POSTGRES_PASSWORD` и `POSTGRES_DB` задают параметры базы. Для этих значений используйте символы, допустимые в URL без кодирования. `TIME_ZONE` задаёт часовой пояс приложения, например `Europe/Moscow`. Данные PostgreSQL хранятся в `out/pgdata`, логи приложения — в `out/logs`.
 
@@ -42,7 +48,7 @@ make env-port-forward
 make todoapp-run
 ```
 
-Переадресация PostgreSQL доступна только на `127.0.0.1`. Если порт 5432 занят, измените `POSTGRES_PORT` в `.env`; Go-сервер подключится к тому же порту. После остановки Go-сервера команда `make env-down` остановит PostgreSQL и переадресацию.
+PostgreSQL и Redis доступны с хоста только через `127.0.0.1`. Порты настраиваются в `.env` переменными `POSTGRES_PORT` и `REDIS_PORT` (по умолчанию `5432` и `6379`). При запуске Go-сервера с внешним Redis можно задать адрес через `REDIS_ADDR`. Команда `make env-down` останавливает PostgreSQL, Redis и переадресацию.
 
 | Команда | Действие |
 | --- | --- |
@@ -98,13 +104,15 @@ curl -i -X DELETE "$API/users/$USER_ID"
 
 ## Тесты
 
-По умолчанию `make test` запускает тесты без подключения к базе. Для проверки CRUD, статистики, ошибок API и миграции запустите PostgreSQL с доступом по TCP. Тест создаёт и удаляет собственную временную базу. Роли из URL нужно право `CREATEDB`.
+По умолчанию `make test` запускает тесты без внешних сервисов. `TODOAPP_TEST_DATABASE_URL` включает проверку CRUD, статистики, ошибок API и миграций. Тест создаёт и удаляет временную базу. Роли из URL нужно право `CREATEDB`. `TODOAPP_TEST_REDIS_ADDR` включает тесты Redis, а с обеими переменными запускается и проверка API с кешем.
 
 ```sh
+make env-up
 make env-port-forward
-TODOAPP_TEST_DATABASE_URL='postgres://todoapp:todoapp_dev@127.0.0.1:5432/todoapp?sslmode=disable' make test
+TODOAPP_TEST_DATABASE_URL='postgres://todoapp:todoapp_dev@127.0.0.1:5432/todoapp?sslmode=disable' \
+  TODOAPP_TEST_REDIS_ADDR=127.0.0.1:6379 make test
 ```
 
-Если вы изменили порт или учётные данные в `.env`, подставьте их в URL.
+Подставьте порты и учётные данные из своего `.env`.
 
-`make test-cover` измеряет покрытие операторов в пакетах `internal/...` и записывает профиль в `out/coverage.out`. Отчёт `out/coverage.html` показывает покрытые строки по файлам. Чтобы учесть интеграционные сценарии, запустите `make test-cover` с той же переменной `TODOAPP_TEST_DATABASE_URL`.
+`make test-cover` измеряет покрытие операторов в пакетах `internal/...` и записывает профиль в `out/coverage.out`. Отчёт `out/coverage.html` показывает покрытые строки по файлам. Чтобы учесть интеграционные сценарии, запустите `make test-cover` с теми же переменными окружения.
