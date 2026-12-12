@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	redis_cache "github.com/Tutiu-Maksim/golang-todoapp/internal/core/cache/redis"
 	"github.com/Tutiu-Maksim/golang-todoapp/internal/core/domain"
 	core_errors "github.com/Tutiu-Maksim/golang-todoapp/internal/core/errors"
 	core_pgx_pool "github.com/Tutiu-Maksim/golang-todoapp/internal/core/repository/postgres/pool/pgx"
@@ -29,9 +30,23 @@ import (
 	users_transport_http "github.com/Tutiu-Maksim/golang-todoapp/internal/features/users/transport/http"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.uber.org/zap"
 )
 
 func TestPostgresAPI(t *testing.T) {
+	testPostgresAPI(t, "")
+}
+
+func TestCachedPostgresAPI(t *testing.T) {
+	addr := os.Getenv("TODOAPP_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set TODOAPP_TEST_REDIS_ADDR to run cached API integration tests")
+	}
+	testPostgresAPI(t, addr)
+}
+
+func testPostgresAPI(t *testing.T, redisAddr string) {
+	t.Helper()
 	pool := openTestPostgres(t)
 	applyMigration(t, pool, "000001_init.up.sql")
 	verifyDescriptionMigration(t, pool)
@@ -42,10 +57,27 @@ func TestPostgresAPI(t *testing.T) {
 	tasks := task_service.NewTasksService(tasksRepo)
 	statistics := statistics_service.NewStatisticsService(statistics_postgres_repository.NewStatisticsRepository(pool))
 
+	var usersAPI users_transport_http.UsersService = &users
+	var tasksAPI tasks_transport_http.TasksService = tasks
+	var statisticsAPI statistics_transport_http.StatisticsService = statistics
+	if redisAddr != "" {
+		client := redis_cache.NewClient(redis_cache.Config{Addr: redisAddr})
+		t.Cleanup(func() { _ = client.Close() })
+		if err := client.Ping(t.Context()).Err(); err != nil {
+			t.Fatal(err)
+		}
+		scope := "test:" + rand.Text()
+		usersCache := redis_cache.New(client, 5*time.Minute, scope+":users", zap.NewNop())
+		tasksCache := redis_cache.New(client, 5*time.Minute, scope+":tasks", zap.NewNop())
+		usersAPI = user_service.NewCachedUsersService(&users, usersCache)
+		tasksAPI = task_service.NewCachedTasksService(tasks, tasksCache)
+		statisticsAPI = statistics_service.NewCachedStatisticsService(statistics, tasksCache)
+	}
+
 	router := core_http_server.NewAPIVersionRouter(core_http_server.ApiVersion1)
-	router.RegisterRoutes(users_transport_http.NewUserService(&users).Routes()...)
-	router.RegisterRoutes(tasks_transport_http.NewTasksHTTPHandler(tasks).Routes()...)
-	router.RegisterRoutes(statistics_transport_http.NewStatisticsHTTPHandler(statistics).Routes()...)
+	router.RegisterRoutes(users_transport_http.NewUserService(usersAPI).Routes()...)
+	router.RegisterRoutes(tasks_transport_http.NewTasksHTTPHandler(tasksAPI).Routes()...)
+	router.RegisterRoutes(statistics_transport_http.NewStatisticsHTTPHandler(statisticsAPI).Routes()...)
 	api := http.StripPrefix("/api/v1", router)
 	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
 		return apiRequest(t, api, method, "/api/v1"+path, body, status)
@@ -97,6 +129,10 @@ func TestPostgresAPI(t *testing.T) {
 	if len(taskList) != 1 || taskList[0].ID != task.ID {
 		t.Fatalf("unexpected task list: %+v", taskList)
 	}
+	before := decodeResponse[statistics_transport_http.GetStatisticsResponse](t, request("GET", "/statistics"+filter, "", 200))
+	if before.TasksCreated != 1 || before.TasksCompleted != 0 {
+		t.Fatalf("unexpected statistics before completing task: %+v", before)
+	}
 	staleTask, err := tasksRepo.GetTask(t.Context(), task.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +141,10 @@ func TestPostgresAPI(t *testing.T) {
 		`{"completed":true,"description":null}`, 200))
 	if done.Version != 2 || !done.Completed || done.CompletedAt == nil || done.Description != nil {
 		t.Fatalf("unexpected completed task: %+v", done)
+	}
+	taskList = decodeResponse[tasks_transport_http.GetTasksResponse](t, request("GET", "/tasks"+filter, "", 200))
+	if len(taskList) != 1 || !taskList[0].Completed || taskList[0].Version != done.Version {
+		t.Fatalf("unexpected task list after completing task: %+v", taskList)
 	}
 	if _, err := tasksRepo.PatchTask(t.Context(), task.ID, staleTask); !errors.Is(err, core_errors.ErrConflict) {
 		t.Fatalf("stale task update error = %v, want conflict", err)

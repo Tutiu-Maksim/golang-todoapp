@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	redis_cache "github.com/Tutiu-Maksim/golang-todoapp/internal/core/cache/redis"
 	core_config "github.com/Tutiu-Maksim/golang-todoapp/internal/core/config"
 	core_logger "github.com/Tutiu-Maksim/golang-todoapp/internal/core/logger"
 	core_pgx_pool "github.com/Tutiu-Maksim/golang-todoapp/internal/core/repository/postgres/pool/pgx"
@@ -63,20 +64,31 @@ func main() {
 	}
 	defer pool.Close()
 
+	redisConfig, err := redis_cache.NewConfig()
+	if err != nil {
+		logger.Fatal("failed to load Redis config", zap.Error(err))
+	}
+	redisClient := redis_cache.NewClient(redisConfig)
+	defer redisClient.Close()
+	usersCache := redis_cache.New(redisClient, redisConfig.CacheTTL, "users", logger.Logger)
+	tasksCache := redis_cache.New(redisClient, redisConfig.CacheTTL, "tasks", logger.Logger)
+
 	logger.Debug("initializing feature", zap.String("feature", "users"))
-	usersRepositore := users_postgres_repository.NewUserRepository(pool)
-	usersService := user_service.NewUsersService(usersRepositore)
-	usersTransportHTTP := users_transport_http.NewUserService(&usersService)
+	usersRepository := users_postgres_repository.NewUserRepository(pool)
+	usersService := user_service.NewUsersService(usersRepository)
+	usersTransportHTTP := users_transport_http.NewUserService(user_service.NewCachedUsersService(&usersService, usersCache))
 
 	logger.Debug("initializing feature", zap.String("feature", "tasks"))
 	tasksRepository := task_postgres_repository.NewTasksRepository(pool)
 	tasksService := task_service.NewTasksService(tasksRepository)
-	tasksTransportHTTP := tasks_transport_http.NewTasksHTTPHandler(tasksService)
+	tasksTransportHTTP := tasks_transport_http.NewTasksHTTPHandler(task_service.NewCachedTasksService(tasksService, tasksCache))
 
 	logger.Debug("initializing feature", zap.String("feature", "statistics"))
 	statisticsRepository := statistics_postgres_repository.NewStatisticsRepository(pool)
 	statisticsService := statistics_service.NewStatisticsService(statisticsRepository)
-	statisticsTransportHTTP := statistics_transport_http.NewStatisticsHTTPHandler(statisticsService)
+	statisticsTransportHTTP := statistics_transport_http.NewStatisticsHTTPHandler(
+		statistics_service.NewCachedStatisticsService(statisticsService, tasksCache),
+	)
 
 	logger.Debug("initializing feature", zap.String("feature", "web"))
 	webRepository := web_repository_fs.NewWebRepository()

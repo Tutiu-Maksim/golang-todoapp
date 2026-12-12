@@ -4,6 +4,8 @@ services:
       context: .
       dockerfile: cmd/todoapp/Dockerfile
     depends_on:
+      todoapp-redis:
+        condition: service_started
       todoapp-postgres-migrate:
         condition: service_completed_successfully
     environment:
@@ -14,6 +16,8 @@ services:
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_TIMEOUT=${POSTGRES_TIMEOUT:-5s}
+      - REDIS_ADDR=todoapp-redis:6379
+      - REDIS_CACHE_TTL=${REDIS_CACHE_TTL:-5m}
       - LOGGER_LEVEL=${LOGGER_LEVEL:-info}
       - LOGGER_FOLDER=/app/out/logs
       - TIME_ZONE=${TIME_ZONE:-UTC}
@@ -21,6 +25,18 @@ services:
       - ./out/logs:/app/out/logs
     ports:
       - "${HTTP_PORT:-5050}:5050"
+    restart: always
+
+  todoapp-redis:
+    image: redis:8
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
     restart: always
 
   todoapp-postgres:

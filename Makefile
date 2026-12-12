@@ -2,6 +2,7 @@
 export
 
 PROJECT_ROOT := $(CURDIR)
+REDIS_PORT ?= 6379
 .DEFAULT_GOAL := env-up
 
 .PHONY: env-up env-down logs-clear env-cleanup env-port-forward env-port-close \
@@ -9,10 +10,10 @@ PROJECT_ROOT := $(CURDIR)
 	todoapp-deploy todoapp-undeploy swagger-gen ps test test-cover
 
 env-up:
-	@docker compose up -d --wait todoapp-postgres
+	@docker compose up -d --wait todoapp-postgres todoapp-redis
 
 env-down:
-	@docker compose --profile tools stop port-forwarder todoapp-postgres
+	@docker compose --profile tools stop port-forwarder todoapp-postgres todoapp-redis
 
 logs-clear:
 	@printf '%s' 'Очистить logs? Опасность утери данных. [y/N] '; \
@@ -65,7 +66,7 @@ migrate-action:
 
 todoapp-run:
 	@LOGGER_FOLDER="$(PROJECT_ROOT)/out/logs" POSTGRES_HOST=127.0.0.1 \
-		go run ./cmd/todoapp
+		REDIS_ADDR="$${REDIS_ADDR:-127.0.0.1:$(REDIS_PORT)}" go run ./cmd/todoapp
 
 todoapp-deploy:
 	@docker compose up -d --build todoapp
